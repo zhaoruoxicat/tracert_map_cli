@@ -1,0 +1,231 @@
+#!/usr/bin/python3
+"""Display a Linux traceroute with per-address GeoIP information."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from urllib.request import Request, urlopen
+
+CACHE_TTL = 30 * 86400
+HOP_LINE = re.compile(r"^\s*(\d+)\s+(.+)$")
+PROBE = re.compile(r"(\d+(?:\.\d+)?)\s+ms\b|(\*)|([^\s]+)")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I | re.ASCII)
+
+
+def target_address(target, family):
+    try:
+        address = ipaddress.ip_address(target)
+    except ValueError:
+        host = target.encode("idna").decode("ascii")
+        labels = host.removesuffix(".").split(".")
+        if len(host.removesuffix(".")) > 253 or not all(map(LABEL.fullmatch, labels)):
+            raise ValueError("请输入有效的 IP 地址或域名")
+        results = socket.getaddrinfo(host, None, family, socket.SOCK_DGRAM)
+        return ipaddress.ip_address(results[0][4][0])
+    if (family == socket.AF_INET and address.version != 4
+            or family == socket.AF_INET6 and address.version != 6):
+        raise ValueError("目标 IP 与指定的地址族不一致")
+    return address
+
+
+def parse_hops(output):
+    for line in output.splitlines():
+        hop = HOP_LINE.match(line)
+        if not hop:
+            continue
+        number, body = hop.groups()
+        address = None
+        probes = []
+        for token in PROBE.finditer(body):
+            rtt, timeout, word = token.groups()
+            if rtt is not None:
+                probes.append((address, float(rtt)))
+            elif timeout:
+                probes.append((None, None))
+            else:
+                try:
+                    address = ipaddress.ip_address(word)
+                except ValueError:
+                    continue  # Linux traceroute annotations such as !H
+        if probes:
+            yield int(number), probes
+
+
+def geoip(address):
+    request = Request(
+        f"https://api.ip.sb/geoip/{address}",
+        headers={"User-Agent": "tracertmap/1.0"},
+    )
+    try:
+        with urlopen(request, timeout=4) as response:
+            data = json.load(response)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and any(
+        data.get(key) for key in ("country", "region", "city", "isp", "organization")
+    ):
+        return data
+    return None
+
+
+def is_public(address):
+    return (address.is_global and not address.is_multicast
+            and not getattr(address, "is_site_local", False))
+
+
+def locate(addresses):
+    # Normalize scoped IPv6 addresses before querying or caching.
+    public = {
+        str(address).split("%", 1)[0]
+        for address in addresses
+        if is_public(address)
+    }
+    if not public:
+        return {}
+    results = {}
+    cache = None
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache_path = base / "tracertmap" / "geoip.sqlite3"
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache = sqlite3.connect(cache_path, timeout=1)
+        cache.execute(
+            "CREATE TABLE IF NOT EXISTS geoip "
+            "(ip TEXT PRIMARY KEY, fetched INTEGER NOT NULL, data TEXT NOT NULL)"
+        )
+        cutoff = int(time.time()) - CACHE_TTL
+        for address in sorted(public):
+            row = cache.execute(
+                "SELECT data FROM geoip WHERE ip = ? AND fetched >= ?",
+                (address, cutoff),
+            ).fetchone()
+            if row:
+                try:
+                    data = json.loads(row[0])
+                except ValueError:
+                    continue
+                if isinstance(data, dict):
+                    results[address] = data
+    except (OSError, sqlite3.Error):
+        pass
+
+    try:
+        missing = sorted(public - results.keys())
+        if missing:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                fetched = {
+                    address: data
+                    for address, data in zip(missing, pool.map(geoip, missing))
+                    if data is not None
+                }
+            results.update(fetched)
+            if cache is not None and fetched:
+                try:
+                    with cache:
+                        cache.executemany(
+                            "INSERT OR REPLACE INTO geoip VALUES (?, ?, ?)",
+                            [(ip, int(time.time()), json.dumps(data))
+                             for ip, data in fetched.items()],
+                        )
+                except sqlite3.Error:
+                    pass
+        return results
+    finally:
+        if cache is not None:
+            cache.close()
+
+
+def location(address, locations):
+    if not is_public(address):
+        return "非公网地址"
+    data = locations.get(str(address).split("%", 1)[0])
+    if not data:
+        return "归属地查询失败"
+    parts = [data.get(key) for key in ("country", "region", "city")]
+    parts.append(data.get("isp") or data.get("organization"))
+    if data.get("asn"):
+        asn = str(data["asn"])
+        parts.append(asn if asn.upper().startswith("AS") else f"AS{asn}")
+    return " / ".join(dict.fromkeys(
+        " ".join(part.split()) for part in parts if isinstance(part, str) and part.strip()
+    )) or "归属地未知"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="显示到 IP 或域名的路由追踪与逐跳 IP 归属地")
+    parser.add_argument("target", metavar="目标", help="IPv4、IPv6 或域名")
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("-4", dest="family", action="store_const",
+                        const=socket.AF_INET, help="使用 IPv4")
+    family.add_argument("-6", dest="family", action="store_const",
+                        const=socket.AF_INET6, help="使用 IPv6")
+    parser.set_defaults(family=socket.AF_UNSPEC)
+    parser.add_argument("-m", "--max-hops", type=int, default=30,
+                        metavar="跳数", help="最大跳数（默认 30）")
+    args = parser.parse_args()
+    if not 1 <= args.max_hops <= 255:
+        parser.error("最大跳数须在 1 到 255 之间")
+    traceroute = shutil.which("traceroute")
+    if not traceroute:
+        print("找不到 traceroute，请安装 traceroute 软件包", file=sys.stderr)
+        return 1
+    try:
+        target = target_address(args.target, args.family)
+    except (ValueError, OSError) as error:
+        print(f"目标解析失败：{error}", file=sys.stderr)
+        return 1
+
+    print(f"追踪 {args.target} ({target})，最多 {args.max_hops} 跳", flush=True)
+    try:
+        completed = subprocess.run(
+            [traceroute, f"-{target.version}", "-n", "-q", "3", "-w", "2",
+             "-m", str(args.max_hops), "--", str(target)],
+            env={**os.environ, "LC_ALL": "C"}, capture_output=True,
+            text=True, errors="replace", check=False,
+        )
+    except OSError as error:
+        print(f"追踪失败：{error}", file=sys.stderr)
+        return 1
+    hops = list(parse_hops(completed.stdout))
+    if completed.stderr.strip():
+        print(completed.stderr.strip(), file=sys.stderr)
+    if not hops:
+        print("追踪未返回逐跳结果", file=sys.stderr)
+        return 1
+
+    locations = locate({ip for _, probes in hops for ip, _ in probes if ip is not None})
+    print(f"{'跳':>2}  {'探测 / RTT':<34} IP 归属地（国家 / 地区 / 城市 / 网络）")
+    for number, probes in hops:
+        addresses = list(dict.fromkeys(ip for ip, _ in probes if ip is not None))
+        timings = "  ".join("*" if rtt is None else f"{rtt:g} ms" for _, rtt in probes)
+        if not addresses:
+            print(f"{number:>2}  {timings:<38} 请求超时")
+            continue
+        for index, ip in enumerate(addresses):
+            if len(addresses) > 1:
+                timings = "  ".join(
+                    "*" if probe_ip is None else f"{rtt:g} ms" if probe_ip == ip else "-"
+                    for probe_ip, rtt in probes
+                )
+            print(f"{str(number) if index == 0 else '':>2}  {timings:<38} "
+                  f"{ip}  {location(ip, locations)}")
+    if not any(ip == target for _, probes in hops for ip, _ in probes):
+        print("追踪结果中未收到目标 IP 的回复")
+    return 1 if completed.returncode else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
